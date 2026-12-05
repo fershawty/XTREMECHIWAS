@@ -40,6 +40,7 @@ class FlowSnapshot:
     oi_change_pct: float | None = None  # Cambio del open interest en 1 h (%)
     funding: float | None = None  # Tasa por periodo (0.0001 = 0.01%)
     funding_min: float | None = None  # Minutos para el próximo cobro
+    funding_trend: float | None = None  # Cambio del funding entre los últimos cobros (hacia dónde va)
 
     @property
     def whale_net(self) -> float | None:
@@ -107,6 +108,13 @@ class FlowFeed:
             out.funding_min = max(0.0, (float(p["nextFundingTime"]) / 1000 - time.time()) / 60)
         except Exception as exc:  # noqa: BLE001
             log.info("Funding de %s no disponible: %s", coin, exc)
+        try:  # Hacia dónde va el funding: cada vez más caro para un lado = se está amontonando
+            hist = self._get("/fapi/v1/fundingRate", symbol=sym, limit=4) or []
+            rates = [float(h["fundingRate"]) for h in hist]
+            if len(rates) >= 2:
+                out.funding_trend = rates[-1] - sum(rates[:-1]) / len(rates[:-1])
+        except Exception as exc:  # noqa: BLE001
+            log.info("Historial de funding de %s no disponible: %s", coin, exc)
         with self._lock:
             self._cache[coin] = (time.time(), out)
         return out

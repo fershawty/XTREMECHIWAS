@@ -249,6 +249,14 @@ jobs:
           - **Windows**: `FGView-V2-Windows.zip` → descomprime y abre `FGView\FGView.exe`
           - **Mac Intel (macOS 12 Monterey o superior)**: `FGView-V2-macOS-Intel.dmg` → arrastra a Aplicaciones; la primera vez Control + clic → Abrir
 
+          **Novedades v5.10 · 🛟 ANTI-LIQUIDACIÓN: que un squeeze ya no te saque**
+          - **Perfil de movimientos en contra:** mide en 90 días, solo en los ratos con volatilidad parecida a la de ahora, cuánto se mueve el precio en contra en 30 min (mediana, 95%, 99% y el PEOR caso). Antes solo miraba el peor de las últimas 24 h.
+          - **Supervivencia (el arreglo de fondo):** el apalancamiento se recorta para que la liquidación quede más lejos que 3× el stop, 1.5× el 99% peor y 1.1× el peor movimiento de 90 días, lo que mande más. Si ni con 1x alcanza, no se opera. Ejemplo real: donde antes permitía 20x (liquidación a 4.5%) en un mercado con squeezes de 6.3%, ahora capa en 13x (liquidación a 7.2%).
+          - **Presión de squeeze 0-100:** gente amontonada, funding extremo y hacia dónde va, open interest subiendo sin que el precio acompañe, racimos de liquidaciones cerca, libro delgado del lado del peligro, mechas de caza de stops y arrastre del mercado. Cada parte con su número. Bloquea desde 70.
+          - **Cascada en curso:** si el precio pega un salto fuerte mientras el open interest se desploma, son liquidaciones en cadena: GATE bloquea y dice que esperes.
+          - **Stop fuera de los racimos:** si tu stop cae donde se liquidan los de tu lado, se empuja más allá (ahí es justo donde cazan stops).
+          - La Trade Card ahora muestra la LIQUIDACIÓN y si aguanta el peor caso de 90 días.
+
           **Novedades v5.9 · CONECTAR_GROK.bat: conectar con Grok en un clic**
           - Nuevo `CONECTAR_GROK.bat` junto a `FGView.exe` (Windows): doble clic y abre FG VIEW y el túnel de Cloudflare, con los pasos en pantalla para pegar la dirección en FG VIEW y en grok.com. Si falta cloudflared, te dice el comando exacto para instalarlo.
 

@@ -116,8 +116,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "FGView",
             "CFBundleDisplayName": "FG VIEW",
-            "CFBundleShortVersionString": "5.9.0",
-            "CFBundleVersion": "5.9.0",
+            "CFBundleShortVersionString": "5.10.0",
+            "CFBundleVersion": "5.10.0",
             "LSMinimumSystemVersion": "12.0",
             "NSHighResolutionCapable": True,
             "NSHumanReadableCopyright": "FG VIEW V2 · BY GUS X FER X ALFREDOBONUS",

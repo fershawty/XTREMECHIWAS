@@ -114,7 +114,7 @@ class PositionPlanner:
     # ------------------------------------------------------------------- plan
     def plan(self, capital: float, symbol: str, direction: str, entry: float, atr5: float | None = None,
              lev_cap: int | None = None, risk_pct: float | None = None, risk_max: float | None = None,
-             margin_max_pct: float | None = None) -> Plan:
+             margin_max_pct: float | None = None, sl_min_pct: float | None = None) -> Plan:
         """`lev_cap`: tope extra de apalancamiento (squeeze). `risk_pct`: riesgo pedido (Kelly), nunca mayor que la tabla."""
         if capital <= 0 or entry <= 0 or direction not in ("LONG", "SHORT"):
             raise ValueError("Capital, entrada y dirección (LONG/SHORT) son obligatorios.")
@@ -133,6 +133,8 @@ class PositionPlanner:
         sl_frac, sl_source = tier.sl / 100.0, "tabla"
         if atr5 and atr5 > 0 and cfg.atr_sl_mult * atr5 / entry > sl_frac:
             sl_frac, sl_source = cfg.atr_sl_mult * atr5 / entry, "ATR"
+        if sl_min_pct and sl_min_pct / 100.0 > sl_frac:  # Stop empujado fuera de un racimo de liquidaciones
+            sl_frac, sl_source = sl_min_pct / 100.0, "anti-caza"
         d = 1 if direction == "LONG" else -1
         stop = entry * (1 - d * sl_frac)
 

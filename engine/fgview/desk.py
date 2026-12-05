@@ -510,16 +510,69 @@ class Desk:
             st, head = "block", head + " · ⛔ el cobro de funding está por llegar y te toca pagar"
         return AgentResult("FUNDING", st, head, value=v, ms=(time.perf_counter() - t0) * 1000), v
 
-    @staticmethod
-    def gate_agent(sq, direction: str) -> AgentResult:
+    def gate_agent(self, sq, direction: str, snap=None, flow=None, pos=None, df_hist=None,
+                   dec: DeskDecision | None = None) -> tuple[AgentResult, dict]:
+        """
+        🚧 Compuerta anti-squeeze y ANTI-LIQUIDACIÓN. Devuelve (resultado, límites para el plan).
+        Bloquea si hay cascada de liquidaciones, si la presión de squeeze es alta o si ni con 1x la
+        liquidación queda a salvo. Además entrega el apalancamiento máximo que de verdad aguanta y, si hace
+        falta, un stop más ancho para que no quede dentro de un racimo de liquidaciones.
+        """
+        from engine.fgview.cascade import adverse_profile, liquidation_clusters_of, squeeze_pressure, stop_min_pct, survival
+
         t0 = time.perf_counter()
-        head = f"squeeze {sq.points} pts ({sq.risk}) · peor movimiento {sq.max_move_pct:.2f}% → máx. seguro {sq.lev_cap}x"
+        limits: dict = {"lev_cap": sq.lev_cap}
+        bits = [f"squeeze {sq.points} pts ({sq.risk})"]
+        hard = sq.risk == "alto"
+        price = getattr(snap, "price", None)
+        atr = getattr(snap, "atr5", None)
+        clusters = liquidation_clusters_of(snap.df5) if snap is not None else None
+        # Presión de squeeze (0-100) con el combustible real
+        pres = None
+        if snap is not None:
+            pres = squeeze_pressure(
+                snap.df5, direction, funding=getattr(snap, "funding", None),
+                funding_trend=getattr(flow, "funding_trend", None),
+                crowd_pct=(getattr(pos, "short_pct", None) if direction == "SHORT" else getattr(pos, "long_pct", None)),
+                oi_change_pct=getattr(flow, "oi_change_pct", None), order_book=getattr(snap, "order_book", None),
+                clusters=clusters, atr=atr)
+            bits.append(f"presión {pres.score}/100 ({pres.level})")
+            limits["pressure"] = pres
+            if pres.cascade or pres.score >= 70:
+                hard = True
+        # Supervivencia: ¿a qué distancia tiene que quedar la liquidación para que un squeeze no la alcance?
+        prof = adverse_profile(df_hist if df_hist is not None else (snap.df5 if snap is not None else None),
+                               direction, horizon_bars=6, atr_now=atr)
+        sl_guess = max(self.s.planner.tiers.for_coin(dec.symbol if dec else "")[0].sl,
+                       (self.s.config.atr_sl_mult * atr / price * 100) if (atr and price) else 0.0)
+        surv = survival(sl_guess, prof, liq_safety=self.s.config.liq_safety)
+        limits["survival"], limits["profile"] = surv, prof
+        limits["lev_cap"] = min(sq.lev_cap, surv.max_leverage)
+        if prof is not None:
+            bits.append(f"peor caso 30 min {prof.p99:.2f}% (99%) / {prof.worst:.2f}% · liq. ≥ {surv.need_pct:.2f}% "
+                        f"({surv.binding}) → máx. {limits['lev_cap']}x")
+        else:
+            bits.append(f"máx. seguro {limits['lev_cap']}x")
+        if not surv.ok:
+            hard = True
+        # Stop fuera de los racimos de liquidación (ahí es donde cazan stops)
+        if price and clusters:
+            new_sl, why = stop_min_pct(price, direction, clusters, sl_guess)
+            if why and new_sl > sl_guess:
+                limits["sl_min_pct"] = new_sl
+                bits.append(why[:90])
+            elif why:
+                hard = True
+                bits.append(why[:110])
+        head = " · ".join(bits)
         if sq.reasons:
             head += " · " + sq.reasons[0][:70]
-        st = "block" if sq.risk == "alto" else "pass"
-        if st == "block":
-            head += f" · ⛔ {sq.label}"
-        return AgentResult("GATE", st, head, value=float(sq.points), ms=(time.perf_counter() - t0) * 1000)
+        if hard:
+            why = (pres.advice if pres is not None and (pres.cascade or pres.score >= 70)
+                   else surv.reason if not surv.ok else sq.label)
+            head += f" · ⛔ {why}"
+        return (AgentResult("GATE", "block" if hard else "pass", head, value=float(pres.score if pres else sq.points),
+                            ms=(time.perf_counter() - t0) * 1000), limits)
 
     @staticmethod
     def guard_agent(plan: Plan, snap) -> tuple[AgentResult, dict]:
@@ -576,13 +629,26 @@ class Desk:
         dec.raw["squeeze"] = sq.points
         if pos is not None:
             dec.raw["crowd"] = pos.short_pct if rep.direction == "SHORT" else pos.long_pct
-        gate = self.gate_agent(sq, rep.direction)
+        try:
+            df_hist, _bm_hist = self._history(symbol, market, exchange)
+        except Exception:  # noqa: BLE001 - sin historial largo se usa lo que haya en el snapshot
+            df_hist = None
+        gate, limits = self.gate_agent(sq, rep.direction, snap, flow, pos, df_hist, dec)
         dec.results.append(gate)
+        lev_cap = limits.get("lev_cap", sq.lev_cap)
+        sl_min = limits.get("sl_min_pct")
+        prof, surv = limits.get("profile"), limits.get("survival")
+        dec.raw["pressure"] = limits["pressure"].score if limits.get("pressure") else None
+        dec.raw["survival"] = {"max_lev": surv.max_leverage, "need_pct": round(surv.need_pct, 3),
+                               "binding": surv.binding} if surv else None
+        dec.raw["adverse"] = {"p95": round(prof.p95, 3), "p99": round(prof.p99, 3), "worst": round(prof.worst, 3),
+                              "n": prof.samples} if prof else None
         if self._extend(dec, "GATE", operable) or (gate.status == "block" and not operable):
             return dec
         # --- PRIOR ---
         t0 = time.perf_counter()
-        base_plan = s.planner.plan(capital, symbol, rep.direction, snap.price, snap.atr5, lev_cap=sq.lev_cap)
+        base_plan = s.planner.plan(capital, symbol, rep.direction, snap.price, snap.atr5, lev_cap=lev_cap,
+                                   sl_min_pct=sl_min)
         prior = s.stats.evaluate(base_plan, snap.df5)
         p_prior = prior.reach[0]
         st_p = "block" if prior.samples >= 30 and p_prior < self.min_prior else "pass"
@@ -647,15 +713,17 @@ class Desk:
         if operable and (objected or risk < 0.1):  # 🎲 Operable: tamaño mínimo porque la mesa no lo respalda
             risk, st_k = min(table_risk, self.OPERABLE_RISK), "info"
         lad = dict(risk_max=ladder_risk, margin_max_pct=50.0) if ladder_risk is not None else {}
-        plan = s.planner.plan(capital, symbol, rep.direction, snap.price, snap.atr5, lev_cap=sq.lev_cap, risk_pct=risk, **lad)
+        plan = s.planner.plan(capital, symbol, rep.direction, snap.price, snap.atr5, lev_cap=lev_cap, risk_pct=risk,
+                              sl_min_pct=sl_min, **lad)
         from engine.fgview.ladder_desk import min_notional
 
         mn = min_notional(coin) if market == "crypto" else 0.0
         if plan.notional < mn:  # Mínimo de orden de Binance
             need = mn / plan.notional * risk
             if need <= 2 * risk:
-                plan = s.planner.plan(capital, symbol, rep.direction, snap.price, snap.atr5, lev_cap=sq.lev_cap,
-                                      risk_pct=need, risk_max=max(need, ladder_risk or need), margin_max_pct=60.0)
+                plan = s.planner.plan(capital, symbol, rep.direction, snap.price, snap.atr5, lev_cap=lev_cap,
+                                      risk_pct=need, risk_max=max(need, ladder_risk or need), margin_max_pct=60.0,
+                                      sl_min_pct=sl_min)
                 risk = need
             if plan.notional < mn * 0.999:
                 st_k = "block"

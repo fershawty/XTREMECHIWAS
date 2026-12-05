@@ -1012,9 +1012,9 @@ def test_gate_blocks_high_squeeze_and_is_hard(fgdb):
     from engine.fgview.squeeze import SqueezeReport
 
     desk = fgdb.desk
-    hi = desk.gate_agent(SqueezeReport("SHORT", "alto", 6, ["caída fuerte"], 3.1, 10), "SHORT")
+    hi, _lim = desk.gate_agent(SqueezeReport("SHORT", "alto", 6, ["caída fuerte"], 3.1, 10), "SHORT")
     assert hi.status == "block" and "SHORT SQUEEZE" in hi.headline
-    assert desk.gate_agent(SqueezeReport("LONG", "bajo", 0), "LONG").status == "pass"
+    assert desk.gate_agent(SqueezeReport("LONG", "bajo", 0), "LONG")[0].status == "pass"
     dec = DeskDecision("SOL/USDT", "SHORT", [hi], ticket=object(), probability=70, edge_r=0.2)
     assert dec.verdict == "NO OPERAR"
 
@@ -1394,3 +1394,107 @@ def test_hotlist_offline_says_so():
     hot = HotList(None, ttl_s=0)
     coins, src = hot.top(5)  # Sin red en el contenedor de pruebas
     assert coins == [] and ("sin conexión" in src or "Binance" in src)
+
+
+def _velas(n=3000, vol=0.0015, spike_at=None, spike=0.0):
+    """Velas sintéticas de 5 min; `spike` mete un movimiento brusco hacia arriba en `spike_at`."""
+    import numpy as _np
+    rng = _np.random.default_rng(7)
+    px = 100.0
+    rows, idx = [], pd.date_range("2026-01-01", periods=n, freq="5min", tz="UTC")
+    for i in range(n):
+        step = rng.normal(0, vol)
+        if spike_at is not None and spike_at <= i < spike_at + 3:
+            step += spike / 3
+        o = px
+        px = max(1e-6, px * (1 + step))
+        h, l = max(o, px) * (1 + abs(rng.normal(0, vol / 3))), min(o, px) * (1 - abs(rng.normal(0, vol / 3)))
+        rows.append((o, h, l, px, abs(rng.normal(1000, 200))))
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"], index=idx)
+    df["atr"] = (df["high"] - df["low"]).rolling(14).mean()
+    return df
+
+
+def test_adverse_profile_and_survival_block_liquidation():
+    """El corazón del anti-liquidación: con un mercado violento, el apalancamiento baja o no se opera."""
+    from engine.fgview.cascade import adverse_profile, survival
+
+    tranquilo = _velas(vol=0.0008)
+    violento = _velas(vol=0.012)
+    p_calm = adverse_profile(tranquilo, "SHORT", horizon_bars=6, atr_now=float(tranquilo["atr"].iloc[-1]))
+    p_wild = adverse_profile(violento, "SHORT", horizon_bars=6, atr_now=float(violento["atr"].iloc[-1]))
+    assert p_calm and p_wild and p_wild.p99 > p_calm.p99 * 3  # el violento exige mucho más
+    assert p_calm.p50 <= p_calm.p95 <= p_calm.p99 <= p_calm.worst and p_calm.horizon_min == 30
+    s_calm = survival(0.5, p_calm)
+    s_wild = survival(0.5, p_wild)
+    assert s_calm.ok and s_wild.max_leverage < s_calm.max_leverage  # menos apalancamiento donde duele
+    # La liquidación SIEMPRE queda más lejos que el peor caso visto
+    for prof, surv in ((p_calm, s_calm), (p_wild, s_wild)):
+        if surv.ok:
+            liq_dist = (1.0 / surv.max_leverage - 0.005) * 100  # margen aislado, mantenimiento 0.5%
+            assert liq_dist >= prof.worst, f"liquidación a {liq_dist:.2f}% dentro del peor caso {prof.worst:.2f}%"
+    brutal = survival(0.5, None)
+    assert brutal.ok  # sin perfil, manda la regla del stop
+    import dataclasses
+    # A 1x la liquidación está a ~99.5%: solo un mercado imposible (peor caso >99%) deja de ser operable
+    assert survival(0.5, dataclasses.replace(p_wild, p99=60.0, worst=90.0)).max_leverage == 1
+    assert not survival(0.5, dataclasses.replace(p_wild, p99=60.0, worst=100.0)).ok
+
+
+def test_squeeze_pressure_and_cascade():
+    """Presión de squeeze: suma el combustible real y detecta la cascada en curso."""
+    from engine.fgview.cascade import cascade_now, squeeze_pressure
+
+    df = _velas(n=400)
+    limpio = squeeze_pressure(df, "SHORT", funding=0.00001, crowd_pct=40, oi_change_pct=0.1)
+    assert limpio.score < 30 and limpio.level == "bajo" and not limpio.danger
+    cargado = squeeze_pressure(
+        df, "SHORT", funding=-0.0009, funding_trend=-0.0002, crowd_pct=70, oi_change_pct=3.0,
+        order_book={"asks": [[101, 1]]}, clusters=[("cortos", 50, df["close"].iloc[-1] * 1.01)],
+        market_move_pct=2.0)
+    assert cargado.score >= 50 and cargado.danger and "NO abras" in cargado.advice or cargado.level in ("alto", "extremo")
+    nombres = [n for n, _p, _d in cargado.parts]
+    assert "Gente amontonada" in nombres and "Liquidaciones cerca" in nombres and len(nombres) == 7
+    # Cascada: salto fuerte con el open interest desplomándose
+    df_spike = _velas(n=400, spike_at=396, spike=0.06)
+    atr = float(df_spike["atr"].iloc[-1])
+    assert cascade_now(df_spike, -3.0, atr)[0]
+    assert not cascade_now(df, -3.0, float(df["atr"].iloc[-1]))[0]  # sin salto no hay cascada
+    assert not cascade_now(df_spike, 1.0, atr)[0]  # salto sin caída de OI: no es cascada
+    assert squeeze_pressure(df_spike, "SHORT", oi_change_pct=-3.0).cascade
+
+
+def test_stop_moved_out_of_liquidation_cluster():
+    """Un stop dentro de un racimo de liquidaciones es donde cazan: se empuja más allá."""
+    from engine.fgview.cascade import stop_min_pct
+
+    price = 100.0
+    # Racimo a 0.5% abajo, con el stop a 0.7%: el precio lo toca ANTES que tu stop y la mecha te barre
+    nuevo, why = stop_min_pct(price, "LONG", [("largos", 50, 99.5)], 0.7)
+    assert nuevo == pytest.approx(0.75) and "racimo" in why
+    # En SHORT el peligro está arriba
+    arriba, why_s = stop_min_pct(price, "SHORT", [("cortos", 50, 100.4)], 0.6)
+    assert arriba == pytest.approx(0.65) and "cortos" in why_s
+    # Racimo más allá del stop: no estorba, no se toca
+    assert stop_min_pct(price, "LONG", [("largos", 50, 99.0)], 0.7) == (0.7, "")
+    # Racimo de largos cuando vas SHORT: no es tu problema
+    assert stop_min_pct(price, "SHORT", [("largos", 50, 100.4)], 0.6) == (0.6, "")
+    # Alejarlo pediría más de lo permitido: se avisa y no se estira
+    # Alejarlo pediría 4.15%, más del tope de 4%: se avisa y el stop no se estira
+    lejos, why3 = stop_min_pct(price, "LONG", [("largos", 10, 96.1)], 4.0)
+    assert lejos == 4.0 and "mejor no operar" in why3
+    assert stop_min_pct(price, "LONG", None, 0.7) == (0.7, "")
+
+
+def test_gate_blocks_cascade_and_caps_leverage(fgdb):
+    """GATE con los datos reales de la mesa: bloquea cascada y recorta el apalancamiento."""
+    from engine.fgview.squeeze import SqueezeReport
+
+    desk = _desk_forced(fgdb)
+    snap = fgdb.loader.load("DEMO/USDT", "demo")
+    res, limits = desk.gate_agent(SqueezeReport("SHORT", "bajo", 0), "SHORT", snap, None, None, snap.df5, None)
+    assert "presión" in res.headline and "liq. ≥" in res.headline
+    assert limits["lev_cap"] >= 1 and limits["survival"].need_pct > 0
+    prof = limits["profile"]
+    if prof and limits["survival"].ok:  # la liquidación nunca cae dentro del peor caso
+        assert (1.0 / limits["lev_cap"] - 0.005) * 100 >= prof.worst - 1e-9

@@ -494,6 +494,18 @@ class Copilot:
                          f"TP1 ${p.tps[0][0]:,.6g} (+{p.tps[0][1]:.2f}%) · {p.leverage}x")
             lines.append(f"           riesgo ${risk:,.2f} ({plan['risk_pct']:.2f}% del capital)"
                          + (f" · tamaño ×{f} por FOMO" if f < 1 else ""))
+            # 🛟 Anti-liquidación: a qué distancia queda la liquidación frente a lo peor que ha hecho el mercado
+            adv, sur = dec.raw.get("adverse"), dec.raw.get("survival")
+            if p.liquidation and p.entry:
+                liq_pct = abs(p.liquidation / p.entry - 1) * 100
+                txt = f"LIQUIDACIÓN ${p.liquidation:,.6g} ({liq_pct:.2f}% de la entrada)"
+                if adv:
+                    aguanta = liq_pct >= adv["worst"]
+                    txt += (f" · lo peor en 90 días fue {adv['worst']:.2f}% y el 99% peor {adv['p99']:.2f}% → "
+                            + ("AGUANTA" if aguanta else "⚠️ NO aguanta el peor caso"))
+                if sur:
+                    txt += f" · tope {sur['max_lev']}x por {sur['binding']}"
+                lines.append(f"           {txt}")
         lines.append(f"FOMO {meter}/10 · {self.coach.line(meter)}")
         br = self.scribe.base_rate(score, int(self.rules.values()["base_rate_window"]))
         if band != "SKIP":

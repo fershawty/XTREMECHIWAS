@@ -230,7 +230,7 @@ def test_coach_pause_and_desk_veto_block_paper(fgdb):
     assert paused["ejecucion"] == "registrada sin abrir" and len(fgdb.positions.all()) == before
 
     fgdb.copilot.rules.change("max_trades_day", 6)
-    fgdb.desk.gate_agent = lambda *a, **k: AgentResult("GATE", "block", "squeeze 6 pts (alto) · ⛔ alto")
+    fgdb.desk.gate_agent = lambda *a, **k: (AgentResult("GATE", "block", "squeeze 6 pts (alto) · ⛔ alto"), {})
     blocked = br.ronda("DEMO", abrir_en_papel=True)
     assert blocked["juez"]["veredicto"] == "VETA" and "NO OPERAR" in blocked["juez"]["porque"]
     assert blocked["ejecucion"] == "registrada sin abrir" and len(fgdb.positions.all()) == before
