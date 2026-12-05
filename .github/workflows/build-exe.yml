@@ -1,0 +1,281 @@
+# Compila FGView.exe en un servidor Windows de GitHub en cada push.
+# Descarga: pestaña "Actions" del repositorio -> última ejecución verde -> "Artifacts" -> FGView-Windows
+name: Build FGView.exe
+
+on:
+  push:
+    branches: [main, futures-scope]
+    tags: ["v*"]  # Etiqueta vX.Y.Z -> compila y publica el Release
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Etiqueta del Release a publicar (ej. v3.0.0). Vacío = solo compilar."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Pruebas (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+      - name: Compilar núcleo C++ (fgcore)
+        run: |
+          pip install pybind11==3.1.0
+          python setup_fgcore.py build_ext --inplace
+          python -c "from engine.fgview import native; print(native.status()); assert native.AVAILABLE"
+      - name: Pytest
+        env:
+          NEWS_FILTER_ENABLED: "false"
+          CONTEXT_ENABLED: "false"
+        run: pytest -q
+
+  windows-exe:
+    name: Compilar .exe (Windows)
+    needs: tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Instalar dependencias + PyInstaller
+        run: pip install -r requirements.txt pyinstaller==6.22.3
+      - name: Compilar núcleo C++ (fgcore, MSVC)
+        continue-on-error: true  # Si fallara, la app usa la versión Python (mismos resultados)
+        run: |
+          pip install pybind11==3.1.0
+          python setup_fgcore.py build_ext --inplace
+          python -c "from engine.fgview import native; print(native.status())"
+      - name: Verificar Tcl/Tk (ventana de arranque)
+        shell: pwsh
+        run: |
+          python -c "import tkinter; t = tkinter.Tcl(); print('Tcl', t.eval('info patchlevel'), t.eval('info library'))"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Tcl no arranca con la configuración por defecto: se apunta a la carpeta tcl de Python"
+            $tcl = Join-Path $env:pythonLocation "tcl\tcl8.6"
+            $tk = Join-Path $env:pythonLocation "tcl\tk8.6"
+            Get-ChildItem (Join-Path $env:pythonLocation "tcl") -ErrorAction SilentlyContinue | Select-Object Name
+            "TCL_LIBRARY=$tcl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "TK_LIBRARY=$tk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            $env:TCL_LIBRARY = $tcl
+            $env:TK_LIBRARY = $tk
+            python -c "import tkinter; t = tkinter.Tcl(); print('Tcl (reparado)', t.eval('info library'))"
+            if ($LASTEXITCODE -ne 0) { Write-Error "Tcl/Tk no utilizable en este Python"; exit 1 }
+          }
+      - name: Compilar
+        run: pyinstaller futures_scope.spec --noconfirm
+      - name: Comprobar datos de Tcl/Tk empaquetados
+        shell: pwsh
+        run: |
+          foreach ($d in "_tcl_data", "_tk_data") {
+            $p = "dist\FGView\_internal\$d"
+            if (-not (Test-Path $p)) { Write-Error "Falta $p en el paquete"; exit 1 }
+            "{0}: {1} archivos" -f $d, (Get-ChildItem $p -Recurse -File).Count
+          }
+      - name: Autotest del ejecutable
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\FGView\FGView.exe" -ArgumentList "--selftest" -Wait -PassThru
+          Get-Content "dist\FGView\data\selftest.txt" -ErrorAction SilentlyContinue
+          Get-Content "dist\FGView\data\launcher.log" -Tail 40 -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { Write-Error "El autotest del .exe falló"; exit 1 }
+          # Entregamos la carpeta limpia (los datos y el .env se crean en el primer arranque del usuario)
+          Remove-Item -Recurse -Force "dist\FGView\data", "dist\FGView\.env" -ErrorAction SilentlyContinue
+      # Se sube la carpeta tal cual: GitHub la entrega en UN solo .zip con FGView/ dentro
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FGView-Windows
+          path: dist/
+          retention-days: 30
+
+  macos-app:
+    name: Compilar .app (macOS ${{ matrix.arch }})
+    needs: tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel  # Mac Intel (compatible desde Monterey 12)
+            arch: intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      PY: .venv/bin/python
+      MACOSX_DEPLOYMENT_TARGET: "12.0"  # Todo lo que se compile aquí debe arrancar desde Monterey
+      # cryptography (dependencia de ccxt) ya no publica binario para Mac Intel en su última
+      # versión; sin esto pip la compila enlazada a librerías de macOS 15. Se fuerza el binario oficial.
+      PIP_ONLY_BINARY: "cryptography,cffi"
+    steps:
+      - uses: actions/checkout@v4
+      # Python OFICIAL de python.org (universal2, compatible desde macOS 11): el Python de
+      # GitHub en macOS 15 trae librerías que exigen macOS 15 y no arrancarían en Sonoma.
+      - name: Instalar Python 3.11 oficial (python.org)
+        run: |
+          curl -sSLo py.pkg https://www.python.org/ftp/python/3.11.9/python-3.11.9-macos11.pkg
+          sudo installer -pkg py.pkg -target /
+          /Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11 -m venv .venv
+          $PY -m pip install --upgrade pip
+      # Homebrew del servidor trae OpenSSL compilada para macOS 15: se elimina ANTES de instalar
+      # para que nada se enlace a ella (la app usará la del Python oficial, compatible con Sonoma).
+      - name: Aislar OpenSSL de Homebrew
+        run: |
+          brew uninstall --ignore-dependencies --force openssl@3 openssl@1.1 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/ossl-modules /usr/local/lib/libcrypto* /usr/local/lib/libssl* /usr/local/opt/openssl* 2>/dev/null || true
+      - name: Instalar dependencias + PyInstaller
+        run: |
+          # ccxt fija cryptography 50, que no tiene binario para Mac Intel: se instala ccxt sin
+          # dependencias y se usa cryptography 48.0.1 (última con binario Intel, API compatible).
+          grep -v '^ccxt' requirements.txt > req-mac.txt
+          $PY -m pip install -r req-mac.txt pyinstaller==6.22.3 2>&1 | tee pip.log
+          $PY -m pip install --no-deps ccxt==4.5.92
+          $PY -m pip install "cryptography==48.0.1" typing_extensions aiohttp yarl orjson coincurve 2>&1 | tee -a pip.log
+          $PY -c "import ccxt, cryptography; print('ccxt', ccxt.__version__, '· cryptography', cryptography.__version__)"
+          echo "--- Paquetes compilados desde código fuente (si hay):"
+          grep -iE "Building wheel for|Building wheels for" pip.log || echo "ninguno"
+      - name: Compilar núcleo C++ (fgcore, clang, Intel, macOS 12)
+        continue-on-error: true  # Si fallara, la app usa la versión Python (mismos resultados)
+        env:
+          ARCHFLAGS: "-arch x86_64"
+        run: |
+          $PY -m pip install pybind11==3.1.0
+          $PY setup_fgcore.py build_ext --inplace
+          $PY -c "from engine.fgview import native; print(native.status())"
+      - name: Compatibilidad con macOS 12 Monterey (reinstala binarios demasiado nuevos)
+        run: $PY tools/macos_compat.py 12.0
+      - name: Verificar Tcl/Tk (ventana de arranque)
+        run: $PY -c "import tkinter; t = tkinter.Tcl(); print('Tcl', t.eval('info patchlevel'), t.eval('info library'))"
+      - name: Compilar
+        run: $PY -m PyInstaller futures_scope.spec --noconfirm
+      - name: Comprobar Tcl/Tk empaquetado y compatibilidad con Monterey (macOS 12)
+        run: |
+          APP=dist/FGView.app/Contents
+          test -f $APP/Frameworks/_tcl_data/init.tcl || test -f $APP/Resources/_tcl_data/init.tcl || { echo "Falta _tcl_data"; exit 1; }
+          test -f $APP/Frameworks/_tk_data/tk.tcl || test -f $APP/Resources/_tk_data/tk.tcl || { echo "Falta _tk_data"; exit 1; }
+          echo "Tcl/Tk empaquetado OK"
+          $PY - <<'PY'
+          import pathlib, re, subprocess, sys
+          MAGIC = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf"}
+          worst, worst_file, count, bad = (0, 0), "", 0, []
+          for p in pathlib.Path("dist/FGView.app").rglob("*"):
+              if p.is_symlink() or not p.is_file():
+                  continue
+              with open(p, "rb") as fh:
+                  if fh.read(4) not in MAGIC:
+                      continue
+              count += 1
+              out = subprocess.run(["otool", "-l", str(p)], capture_output=True, text=True).stdout
+              for block in out.split("Load command"):
+                  if "cmd LC_BUILD_VERSION" in block:
+                      m = re.search(r"^\s*minos (\d+)\.(\d+)", block, re.M)
+                  elif "cmd LC_VERSION_MIN_MACOSX" in block:
+                      m = re.search(r"^\s*version (\d+)\.(\d+)", block, re.M)
+                  else:
+                      continue
+                  if m:
+                      v = (int(m[1]), int(m[2]))
+                      if v > (12, 0):
+                          bad.append(f"{v[0]}.{v[1]} {p}")
+                      if v > worst:
+                          worst, worst_file = v, str(p)
+          print(f"{count} binarios Mach-O · macOS mínimo requerido: {worst[0]}.{worst[1]} ({worst_file})")
+          for b in bad[:20]:
+              print("  exige más que Monterey:", b)
+          if bad:
+              print("--- Binarios que enlazan libcrypto/libssl:")
+              for p in pathlib.Path("dist/FGView.app").rglob("*.so"):
+                  deps = subprocess.run(["otool", "-L", str(p)], capture_output=True, text=True).stdout
+                  hits = [l.strip() for l in deps.splitlines()[1:] if "libcrypto" in l or "libssl" in l]
+                  if hits:
+                      print(f"  {p.name}: {hits}")
+          sys.exit(1 if bad else 0)
+          PY
+      - name: Autotest de la app
+        run: |
+          dist/FGView.app/Contents/MacOS/FGView --selftest
+          cat "$HOME/Library/Application Support/FGView/data/selftest.txt" || true
+      - name: Crear .dmg
+        run: |
+          mkdir dmg
+          ditto dist/FGView.app dmg/FGView.app
+          ln -s /Applications dmg/Aplicaciones
+          for i in 1 2 3; do
+            hdiutil create -volname "FG VIEW" -srcfolder dmg -ov -format UDZO "FGView-macOS-${{ matrix.arch }}.dmg" && break
+            sleep 5
+          done
+          ls -lh *.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FGView-macOS-${{ matrix.arch }}
+          path: FGView-macOS-${{ matrix.arch }}.dmg
+          retention-days: 30
+
+  release:
+    name: Publicar Release
+    needs: [windows-exe, macos-app]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Preparar archivos
+        run: |
+          cd art/FGView-Windows && zip -qr ../../FGView-V2-Windows.zip FGView && cd ../..
+          cp art/FGView-macOS-intel/FGView-macOS-intel.dmg FGView-V2-macOS-Intel.dmg
+          ls -lh *.zip *.dmg
+      - name: Crear Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'MD'
+          ## FG VIEW · BUILD 1 · BY GUS X FER X ALFREDOBONUS
+
+          Terminal de trading para futuros de Binance: mesa de 12 agentes, Time Machine (100,000 simulaciones), anti-liquidación, GROK DESK por MCP y piloto automático en papel.
+
+          **Descargas**
+          - **Windows**: `FGView-V2-Windows.zip` → descomprime y abre `FGView\FGView.exe`
+          - **Mac Intel (macOS 12 Monterey o superior)**: `FGView-V2-macOS-Intel.dmg` → arrastra a Aplicaciones; la primera vez Control + clic → Abrir
+
+          **Novedades v5.11 · Modo fácil: presupuesto, apalancamiento seguro y riesgo de squeeze**
+          - **💰 Tu presupuesto:** capital, cuánto arriesgas si toca el SL (en USDT y %), margen que usas, tamaño de la posición y el estado del COACH (operaciones de hoy, abiertas, P&L, pausas).
+          - **⚡ Hasta cuánto apalancamiento aguanta ESTE mercado:** tabla de 3x a 100x con el margen, a qué % te liquidan, cuánto ganas si llega a TP1 y cuánto pierdes si salta el SL, y sobre todo si **aguanta el peor movimiento de los últimos 90 días** (las que te liquidarían salen marcadas 💀). Arriba, el recomendado, el máximo seguro y qué regla pone el tope.
+          - **🛟 Riesgo de squeeze AHORA:** el puntaje 0-100 con sus 7 partes y lo que dicen los datos de cada una, aviso grande si hay cascada de liquidaciones en curso, los racimos de liquidación más cercanos con su distancia, y la memoria del mercado (cuánto se mueve en contra en 30 min).
+
+          **Novedades v5.10 · 🛟 ANTI-LIQUIDACIÓN: que un squeeze ya no te saque**
+          - **Perfil de movimientos en contra:** mide en 90 días, solo en los ratos con volatilidad parecida a la de ahora, cuánto se mueve el precio en contra en 30 min (mediana, 95%, 99% y el PEOR caso). Antes solo miraba el peor de las últimas 24 h.
+          - **Supervivencia (el arreglo de fondo):** el apalancamiento se recorta para que la liquidación quede más lejos que 3× el stop, 1.5× el 99% peor y 1.1× el peor movimiento de 90 días, lo que mande más. Si ni con 1x alcanza, no se opera. Ejemplo real: donde antes permitía 20x (liquidación a 4.5%) en un mercado con squeezes de 6.3%, ahora capa en 13x (liquidación a 7.2%).
+          - **Presión de squeeze 0-100:** gente amontonada, funding extremo y hacia dónde va, open interest subiendo sin que el precio acompañe, racimos de liquidaciones cerca, libro delgado del lado del peligro, mechas de caza de stops y arrastre del mercado. Cada parte con su número. Bloquea desde 70.
+          - **Cascada en curso:** si el precio pega un salto fuerte mientras el open interest se desploma, son liquidaciones en cadena: GATE bloquea y dice que esperes.
+          - **Stop fuera de los racimos:** si tu stop cae donde se liquidan los de tu lado, se empuja más allá (ahí es justo donde cazan stops).
+          - La Trade Card ahora muestra la LIQUIDACIÓN y si aguanta el peor caso de 90 días.
+
+          **Novedades v5.9 · CONECTAR_GROK.bat: conectar con Grok en un clic**
+          - Nuevo `CONECTAR_GROK.bat` junto a `FGView.exe` (Windows): doble clic y abre FG VIEW y el túnel de Cloudflare, con los pasos en pantalla para pegar la dirección en FG VIEW y en grok.com. Si falta cloudflared, te dice el comando exacto para instalarlo.
+
+          **Novedades v5.8 · 🔥 Mejores para operar + muchas más criptos**
+          - Nueva página «Mejores para operar» (menú Escanear): lee en vivo TODOS los perpetuos USDT-M de Binance y te dice, en palabras simples, cuáles están mejor para operar ahora: cuánto dinero se mueve, qué tan movida está, cuántas operaciones reales hay y un puntaje 0-100, con su nivel de riesgo y avisos. No predice el precio: dice si se puede operar. Desde ahí mandas una a la mesa de 12 agentes.
+          - Muchas más criptos clasificadas (92 en total): ZEC, DASH, ETC, XLM, HBAR, ATOM, FIL, ICP, AAVE, UNI, ALGO, VET, EGLD, THETA, MKR, NEO, EOS, STX, IMX, RUNE, KAS, TAO, CRV, LDO, DYDX, GRT, SNX, COMP, GALA, SAND, MANA, AXS, KAVA, ORDI, PENGU, PNUT, VIRTUAL, SPX, FARTCOIN, MOODENG, GOAT, AI16Z, MOVE, BERA, KAITO, ME, IP, S, ZRO, STRK, BLUR, APE, CHZ, ROSE, ZIL y más.
+          - Nueva herramienta MCP `fg_mejores_criptos` para que Grok elija dónde mirar antes de hacer su pick.
+          - En GROK PICK, Grok también manda **su apalancamiento**: se acepta si la liquidación queda lejos del stop y dentro del máximo del nivel; si no, se le dice el máximo para que corrija.
+
+          **Versiones anteriores**
+          Todo el historial de cambios está en https://github.com/fershawty/XTREMECHIWAS/releases
+
+          _Herramienta educativa: solo ejecuta órdenes si tú confirmas (papel por defecto). No es asesoría financiera._
+          MD
+          TAG="${{ inputs.release_tag }}"; TAG="${TAG:-$GITHUB_REF_NAME}"
+          gh release create "$TAG" FGView-V2-Windows.zip FGView-V2-macOS-Intel.dmg --target "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY" --title "FG VIEW V2 ($TAG)" --notes-file notes.md --latest
