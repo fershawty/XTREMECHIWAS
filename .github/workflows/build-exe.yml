@@ -249,6 +249,11 @@ jobs:
           - **Windows**: `FGView-V2-Windows.zip` → descomprime y abre `FGView\FGView.exe`
           - **Mac Intel (macOS 12 Monterey o superior)**: `FGView-V2-macOS-Intel.dmg` → arrastra a Aplicaciones; la primera vez Control + clic → Abrir
 
+          **Novedades v5.11 · Modo fácil: presupuesto, apalancamiento seguro y riesgo de squeeze**
+          - **💰 Tu presupuesto:** capital, cuánto arriesgas si toca el SL (en USDT y %), margen que usas, tamaño de la posición y el estado del COACH (operaciones de hoy, abiertas, P&L, pausas).
+          - **⚡ Hasta cuánto apalancamiento aguanta ESTE mercado:** tabla de 3x a 100x con el margen, a qué % te liquidan, cuánto ganas si llega a TP1 y cuánto pierdes si salta el SL, y sobre todo si **aguanta el peor movimiento de los últimos 90 días** (las que te liquidarían salen marcadas 💀). Arriba, el recomendado, el máximo seguro y qué regla pone el tope.
+          - **🛟 Riesgo de squeeze AHORA:** el puntaje 0-100 con sus 7 partes y lo que dicen los datos de cada una, aviso grande si hay cascada de liquidaciones en curso, los racimos de liquidación más cercanos con su distancia, y la memoria del mercado (cuánto se mueve en contra en 30 min).
+
           **Novedades v5.10 · 🛟 ANTI-LIQUIDACIÓN: que un squeeze ya no te saque**
           - **Perfil de movimientos en contra:** mide en 90 días, solo en los ratos con volatilidad parecida a la de ahora, cuánto se mueve el precio en contra en 30 min (mediana, 95%, 99% y el PEOR caso). Antes solo miraba el peor de las últimas 24 h.
           - **Supervivencia (el arreglo de fondo):** el apalancamiento se recorta para que la liquidación quede más lejos que 3× el stop, 1.5× el 99% peor y 1.1× el peor movimiento de 90 días, lo que mande más. Si ni con 1x alcanza, no se opera. Ejemplo real: donde antes permitía 20x (liquidación a 4.5%) en un mercado con squeezes de 6.3%, ahora capa en 13x (liquidación a 7.2%).

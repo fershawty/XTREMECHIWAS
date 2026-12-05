@@ -13,6 +13,7 @@ import streamlit as st
 from engine.fgview.advisor import EASY_COINS
 from engine.fgview.glossary import GLOSSARY
 from engine.position_simulator import fmt_usd
+from ui.easy_risk import render_risk_block
 
 LIGHT_STYLE = {"verde": ("#3FB950", "rgba(63,185,80,0.08)"), "amarillo": ("#F2D27A", "rgba(242,210,122,0.07)"),
                "rojo": ("#F85149", "rgba(248,81,73,0.08)")}
@@ -128,6 +129,8 @@ def render_easy(services, req) -> None:
                 st.info("Ahora mismo **ninguna cripto da una entrada clara**. Lo mejor es esperar: no operar también "
                         "es una decisión ganadora. Esta es la que está más cerca:")
             _card(advisor, best)
+            with st.spinner("Midiendo el riesgo de squeeze y el apalancamiento que aguanta este mercado…"):
+                render_risk_block(services, best, capital)
             _roi_section(advisor, best)
             with st.expander("Ver el resto de criptos revisadas"):
                 for c in cands[1:]:
